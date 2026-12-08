@@ -12,7 +12,10 @@ from __future__ import annotations
 
 # Built-in
 import os
+import re
+import threading
 import zipfile
+from collections import OrderedDict
 from difflib import get_close_matches
 from typing import Any
 
@@ -43,14 +46,24 @@ from fxhoudinimcp_server.dispatcher import register_handler
 _NON_DOC_DIRS = frozenset({"files", "images", "videos", "licenses", "licensing"})
 
 # scope -> {entry_path_without_ext: (original_text, lowercase_text)}
-_CACHE: dict[str, dict[str, tuple[str, str]]] = {}
+# Bounded LRU so scanning 47 help archives doesn't permanently pin ~100 MB in RAM.
+_MAX_CACHED_SCOPES = 16
+_CACHE: OrderedDict[str, dict[str, tuple[str, str]]] = OrderedDict()
+_CACHE_LOCK = threading.Lock()
 
 
 def _help_dir() -> str:
-    """Help root of the running Houdini (separate function for tests)."""
-    # hou.text.expandString, not hou.expandString: the latter is deprecated and
-    # emits a DeprecationWarning on every call. Present since well before 20.5.
-    return os.path.join(hou.text.expandString("$HFS"), "houdini", "help")
+    """Help root of the running Houdini (separate function for tests).
+
+    Reads ``os.environ["HFS"]`` first so help queries can run off Houdini's
+    main UI thread without touching HOM.
+    """
+    hfs = os.environ.get("HFS")
+    if not hfs:
+        # hou.text.expandString, not hou.expandString: the latter is deprecated and
+        # emits a DeprecationWarning on every call. Present since well before 20.5.
+        hfs = hou.text.expandString("$HFS")
+    return os.path.join(hfs, "houdini", "help")
 
 
 def _available_scopes() -> list[str]:
@@ -119,8 +132,10 @@ def _read_dir(root: str) -> dict[str, tuple[str, str]]:
 
 
 def _load_scope(scope: str) -> dict[str, tuple[str, str]]:
-    if scope in _CACHE:
-        return _CACHE[scope]
+    with _CACHE_LOCK:
+        if scope in _CACHE:
+            _CACHE.move_to_end(scope)
+            return _CACHE[scope]
     root = _help_dir()
     zip_path = os.path.join(root, f"{scope}.zip")
     dir_path = os.path.join(root, scope)
@@ -130,8 +145,19 @@ def _load_scope(scope: str) -> dict[str, tuple[str, str]]:
         pages = _read_dir(dir_path)
     else:
         pages = {}
-    _CACHE[scope] = pages
+    with _CACHE_LOCK:
+        _CACHE[scope] = pages
+        _CACHE.move_to_end(scope)
+        while len(_CACHE) > _MAX_CACHED_SCOPES:
+            _CACHE.popitem(last=False)
     return pages
+
+
+def _version_tuple(name: str) -> tuple[int, ...]:
+    """Parse version suffix in 'sop/copytopoints--2.0' -> (2, 0)."""
+    _, _, tail = name.partition("--")
+    nums = re.findall(r"\d+", tail)
+    return tuple(int(n) for n in nums) if nums else (0,)
 
 
 def _title_of(text: str) -> str:
@@ -196,7 +222,8 @@ def search_help(
             solaris, tops, character, ref, shelf. Default: all.
         limit: Max results.
     """
-    available = _require_help()
+    _require_help()
+    available = _available_scopes()
     tokens = [t for t in query.lower().split() if t]
     if not tokens:
         raise ValueError("query must contain at least one word")
@@ -261,20 +288,44 @@ def get_help_page(path: str, offset: int = 0, section: str | None = None, **_: A
             overrides *offset*.
     """
     _require_help()
+    available = _available_scopes()
     normalized = path.strip().strip("/")
     if normalized.endswith(".txt"):
         normalized = normalized[:-4]
     scope, _, entry = normalized.partition("/")
-    if scope not in _available_scopes():
-        raise ValueError(
-            f"Unknown scope '{scope}'. Paths look like 'nodes/sop/scatter', "
-            f"'vex/functions/noise' or 'pyro/lookdev'. Available scopes: "
-            f"{_available_scopes()}"
-        )
+    if scope not in available:
+        # Common LLM shortcut: "sop/scatter" or "lop/karmarendersettings" -> "nodes/..."
+        if "nodes" in available and scope in (
+            "sop",
+            "lop",
+            "dop",
+            "obj",
+            "vop",
+            "cop",
+            "cop2",
+            "top",
+            "out",
+            "chop",
+            "shop",
+        ):
+            scope = "nodes"
+            entry = normalized
+        else:
+            raise ValueError(
+                f"Unknown scope '{scope}'. Paths look like 'nodes/sop/scatter', "
+                f"'vex/functions/noise' or 'pyro/lookdev'. Available scopes: "
+                f"{available}"
+            )
     pages = _load_scope(scope)
     if entry not in pages:
         lowered = {name.lower(): name for name in pages}
         actual = lowered.get(entry.lower())
+        if actual is None:
+            # Resolve versioned Houdini node doc pages like sop/copytopoints -> sop/copytopoints--2.0
+            prefix = entry.lower() + "--"
+            versioned = [orig for low, orig in lowered.items() if low.startswith(prefix)]
+            if versioned:
+                actual = max(versioned, key=_version_tuple)
         if actual is None:
             close = get_close_matches(entry, sorted(pages), n=5, cutoff=0.4)
             raise ValueError(f"No page '{entry}' in {scope}. Close matches: {close}")

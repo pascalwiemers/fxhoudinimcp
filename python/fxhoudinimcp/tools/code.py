@@ -22,27 +22,18 @@ from fxhoudinimcp.server import _get_bridge, mcp
 async def execute_python(
     ctx: Context,
     code: str,
-    justification: str,
+    justification: str = "",
     return_expression: str | None = None,
 ) -> dict:
-    """Execute arbitrary Python code inside Houdini. LAST RESORT only.
+    """Execute Python code inside Houdini when no dedicated tool fits.
 
-    DO NOT use this to:
-    - Create nodes or networks → use build_network or create_node
-    - Set parameters → use set_parameter or set_parameters
-    - Create wrangles or write Python SOPs → use create_wrangle
-    - Connect nodes → use connect_nodes or connect_nodes_batch
-    - Read geometry → use get_geometry_info, get_points, sample_geometry
-
-    ONLY use this when no dedicated tool exists for the operation — i.e.
-    hou.* API calls or Python-level state that no other tool exposes.
-    The justification parameter is mandatory: name the dedicated tools
-    you considered and why none covers this operation.
+    Prefer dedicated tools (build_network, set_parameters, inspect_vop_network,
+    inspect_render_stage, cook_node) for routine work; use execute_python for
+    specialized hou.* / pxr.* queries or atomic multi-step operations.
 
     Args:
         code: Python source code to execute.
-        justification: Which dedicated tools you considered and why none
-            covers this operation.
+        justification: Optional brief note explaining why Python is used.
         return_expression: Python expression to evaluate after execution.
     """
     bridge = _get_bridge(ctx)
@@ -50,7 +41,7 @@ async def execute_python(
     if return_expression is not None:
         payload["return_expression"] = return_expression
     result = await bridge.execute("code.execute_python", payload)
-    if isinstance(result, dict):
+    if isinstance(result, dict) and justification:
         result["justification"] = justification
     return result
 

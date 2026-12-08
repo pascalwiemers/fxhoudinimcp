@@ -19,6 +19,7 @@ import hou
 
 # Internal
 from fxhoudinimcp_server.callbacks import press
+from fxhoudinimcp_server.config import require_inside_project_root
 from fxhoudinimcp_server.dispatcher import register_handler
 from fxhoudinimcp_server.outputs import (
     at_frame as _at_frame,
@@ -371,6 +372,7 @@ def _clear_cache(
                 no_frame.append(filepath)
 
         if should_delete:
+            require_inside_project_root(filepath, "cache file")
             try:
                 file_size = os.path.getsize(filepath)
                 os.remove(filepath)

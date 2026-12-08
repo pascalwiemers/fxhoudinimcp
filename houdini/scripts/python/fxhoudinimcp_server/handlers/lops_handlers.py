@@ -47,11 +47,11 @@ def _require_pxr() -> None:
         )
 
 
-def _get_lop_stage(node_path: str) -> Usd.Stage:
+def _get_lop_stage(node_path: str, force_cook: bool = False) -> Usd.Stage:
     """Return the cooked USD stage from a LOP node.
 
-    Raises:
-        hou.OperationFailed: if node doesn't exist or has no stage.
+    When *force_cook* is True, cooks the LOP explicitly so reads work even when
+    Houdini is in Manual update mode.
     """
     _require_pxr()
     node = hou.node(node_path)
@@ -59,6 +59,8 @@ def _get_lop_stage(node_path: str) -> Usd.Stage:
         raise hou.OperationFailed(f"Node not found: {node_path}")
     if not hasattr(node, "stage"):
         raise hou.OperationFailed(f"Node is not a LOP node (no stage()): {node_path}")
+    if force_cook:
+        node.cook(force=True)
     stage = node.stage()
     if stage is None:
         raise hou.OperationFailed(f"Node has no USD stage: {node_path}")
@@ -2119,3 +2121,333 @@ def _create_light_rig(
 
 
 register_handler("lops.create_light_rig", _create_light_rig)
+
+
+###### lops.inspect_vop_network
+
+
+def _inspect_vop_network(
+    subnet_path: str,
+    include_default_parms: bool = False,
+    max_nodes: int = 200,
+    **_: Any,
+) -> dict[str, Any]:
+    """Return the complete wiring, non-default parameters, and textures of a MaterialX/VOP subnet.
+
+    Replaces dozens of per-node get_node_info / get_parameters calls when
+    auditing or editing Solaris MaterialX / Karma shader subnets.
+    """
+    root = hou.node(subnet_path)
+    if root is None:
+        raise hou.OperationFailed(f"Node not found: {subnet_path}")
+
+    children = list(root.children())
+    truncated = len(children) > max_nodes
+    nodes_out: list[dict[str, Any]] = []
+    connections_out: list[dict[str, Any]] = []
+    textures: list[dict[str, str]] = []
+
+    for child in children[:max_nodes]:
+        parms_out: dict[str, Any] = {}
+        with contextlib.suppress(Exception):
+            for parm in child.parms():
+                with contextlib.suppress(Exception):
+                    if not include_default_parms and parm.isAtDefault():
+                        continue
+                    val = parm.eval()
+                    raw = parm.rawValue()
+                    parms_out[parm.name()] = (
+                        {"value": val, "raw": raw}
+                        if isinstance(raw, str) and raw != str(val)
+                        else val
+                    )
+                    if (
+                        isinstance(val, str)
+                        and ("file" in parm.name().lower() or "tex" in parm.name().lower())
+                        and val.strip()
+                    ):
+                        textures.append(
+                            {"node": child.name(), "parm": parm.name(), "path": val}
+                        )
+
+        pos = None
+        with contextlib.suppress(Exception):
+            p = child.position()
+            pos = [round(float(p[0]), 2), round(float(p[1]), 2)]
+
+        entry: dict[str, Any] = {
+            "name": child.name(),
+            "type": child.type().name(),
+            "position": pos,
+        }
+        if parms_out:
+            entry["parms"] = parms_out
+        nodes_out.append(entry)
+
+        with contextlib.suppress(Exception):
+            for conn in child.inputConnections():
+                src = conn.inputNode()
+                in_name = None
+                out_name = None
+                with contextlib.suppress(Exception):
+                    in_names = child.inputNames()
+                    if conn.inputIndex() < len(in_names):
+                        in_name = in_names[conn.inputIndex()]
+                with contextlib.suppress(Exception):
+                    if src is not None:
+                        out_names = src.outputNames()
+                        if conn.outputIndex() < len(out_names):
+                            out_name = out_names[conn.outputIndex()]
+                connections_out.append(
+                    {
+                        "from": src.name() if src is not None else None,
+                        "from_output": out_name or conn.outputIndex(),
+                        "to": child.name(),
+                        "to_input": in_name or conn.inputIndex(),
+                    }
+                )
+
+    spare_interface: list[str] = []
+    with contextlib.suppress(Exception):
+        spare_interface = [p.name() for p in root.parms() if p.isSpare()]
+
+    return {
+        "subnet_path": root.path(),
+        "subnet_type": root.type().name(),
+        "node_count": len(children),
+        "truncated": truncated,
+        "nodes": nodes_out,
+        "connections": connections_out,
+        "textures": textures,
+        "spare_interface_parms": spare_interface,
+    }
+
+
+register_handler("lops.inspect_vop_network", _inspect_vop_network)
+
+
+###### lops.inspect_render_stage
+
+
+def _inspect_render_stage(
+    node_path: str,
+    force_cook: bool = False,
+    **_: Any,
+) -> dict[str, Any]:
+    """Single-call audit of a Solaris/Karma render stage: cameras, lights, RenderSettings, products, and AOVs."""
+    stage = _get_lop_stage(node_path, force_cook=force_cook)
+    cameras: list[dict[str, Any]] = []
+    lights: list[dict[str, Any]] = []
+    render_settings: list[dict[str, Any]] = []
+    render_products: list[dict[str, Any]] = []
+    render_vars: list[dict[str, Any]] = []
+
+    for prim in stage.Traverse():
+        tname = str(prim.GetTypeName())
+        ppath = str(prim.GetPath())
+        if tname == "Camera":
+            cam_info: dict[str, Any] = {"path": ppath}
+            for aname in ("focalLength", "fStop", "focusDistance", "clippingRange"):
+                attr = prim.GetAttribute(aname)
+                if attr and attr.HasValue():
+                    cam_info[aname] = _usd_value_to_python(attr.Get())
+            cameras.append(cam_info)
+        elif "Light" in tname and tname != "LightFilter":
+            light_info: dict[str, Any] = {"path": ppath, "type": tname}
+            for aname in ("inputs:intensity", "inputs:exposure", "inputs:color", "inputs:texture:file"):
+                attr = prim.GetAttribute(aname)
+                if attr and attr.HasValue():
+                    light_info[aname.replace("inputs:", "")] = _usd_value_to_python(attr.Get())
+            lights.append(light_info)
+        elif tname == "RenderSettings":
+            rs_info: dict[str, Any] = {"path": ppath}
+            cam_rel = prim.GetRelationship("camera")
+            if cam_rel:
+                rs_info["camera"] = [str(t) for t in cam_rel.GetTargets()]
+            prod_rel = prim.GetRelationship("products")
+            if prod_rel:
+                rs_info["products"] = [str(t) for t in prod_rel.GetTargets()]
+            for aname in (
+                "resolution",
+                "karma:global:engine",
+                "karma:global:pathtracedsamples",
+                "karma:global:samplesperpixel",
+                "karma:global:denoiser",
+                "karma:global:use_denoiser",
+                "karma:global:convergence_mode",
+                "karma:global:disable_motionblur",
+                "karma:global:render_device",
+            ):
+                attr = prim.GetAttribute(aname)
+                if attr and attr.HasValue():
+                    rs_info[aname] = _usd_value_to_python(attr.Get())
+            render_settings.append(rs_info)
+        elif tname == "RenderProduct":
+            rp_info: dict[str, Any] = {"path": ppath}
+            for aname in ("productName", "productType", "resolution"):
+                attr = prim.GetAttribute(aname)
+                if attr and attr.HasValue():
+                    rp_info[aname] = _usd_value_to_python(attr.Get())
+            vars_rel = prim.GetRelationship("orderedVars")
+            if vars_rel:
+                rp_info["orderedVars"] = [str(t) for t in vars_rel.GetTargets()]
+            render_products.append(rp_info)
+        elif tname == "RenderVar":
+            rv_info: dict[str, Any] = {"path": ppath}
+            for aname in ("sourceName", "sourceType", "dataType", "driver:parameters:aov:name"):
+                attr = prim.GetAttribute(aname)
+                if attr and attr.HasValue():
+                    rv_info[aname] = _usd_value_to_python(attr.Get())
+            render_vars.append(rv_info)
+
+    active_hydra = None
+    with contextlib.suppress(Exception):
+        if hou.isUIAvailable():
+            for pt in hou.ui.paneTabs():
+                if pt.type() == hou.paneTabType.SceneViewer:
+                    active_hydra = pt.currentHydraRenderer()
+                    break
+
+    return {
+        "node_path": node_path,
+        "cameras": cameras,
+        "lights": lights,
+        "render_settings": render_settings,
+        "render_products": render_products,
+        "render_vars": render_vars,
+        "active_hydra_renderer": active_hydra,
+    }
+
+
+register_handler("lops.inspect_render_stage", _inspect_render_stage)
+
+
+###### lops.search_usd_stage
+
+
+def _search_usd_stage(
+    node_path: str,
+    prim_type: str | None = None,
+    attr_pattern: str | None = None,
+    value_pattern: str | None = None,
+    path_pattern: str | None = None,
+    resolve_bindings: bool = False,
+    check_time_samples: bool = False,
+    limit: int = 100,
+    force_cook: bool = False,
+    **_: Any,
+) -> dict[str, Any]:
+    """Search across a composed USD stage (including instance proxies) by type, path, attr, or value."""
+    stage = _get_lop_stage(node_path, force_cook=force_cook)
+    matches: list[dict[str, Any]] = []
+    scanned = 0
+
+    traversal = (
+        stage.Traverse(Usd.TraverseInstanceProxies())
+        if hasattr(Usd, "TraverseInstanceProxies")
+        else stage.Traverse()
+    )
+    want_type = prim_type.lower() if prim_type else None
+    want_val = value_pattern.lower() if value_pattern else None
+
+    for prim in traversal:
+        scanned += 1
+        ppath = str(prim.GetPath())
+        if path_pattern and not fnmatch.fnmatch(ppath.lower(), path_pattern.lower()):
+            continue
+        ptype = str(prim.GetTypeName())
+        if want_type and want_type not in ptype.lower():
+            continue
+
+        matched_attrs: dict[str, Any] = {}
+        if attr_pattern or want_val:
+            for attr in prim.GetAttributes():
+                aname = attr.GetName()
+                if attr_pattern and not (
+                    fnmatch.fnmatch(aname.lower(), attr_pattern.lower())
+                    or attr_pattern.lower() in aname.lower()
+                ):
+                    continue
+                if not attr.HasValue():
+                    continue
+                val = _usd_value_to_python(attr.Get())
+                if want_val and want_val not in str(val).lower():
+                    continue
+                if check_time_samples:
+                    ts = list(attr.GetTimeSamples()) if hasattr(attr, "GetTimeSamples") else []
+                    matched_attrs[aname] = {"value": val, "time_sample_count": len(ts)}
+                else:
+                    matched_attrs[aname] = val
+            if not matched_attrs:
+                continue
+
+        entry: dict[str, Any] = {"path": ppath, "type": ptype}
+        if matched_attrs:
+            entry["attributes"] = matched_attrs
+        if resolve_bindings:
+            with contextlib.suppress(Exception):
+                mat, _ = UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial()
+                entry["bound_material"] = str(mat.GetPath()) if mat else None
+        matches.append(entry)
+        if len(matches) >= limit:
+            break
+
+    return {
+        "node_path": node_path,
+        "scanned_prims": scanned,
+        "match_count": len(matches),
+        "truncated": len(matches) >= limit,
+        "matches": matches,
+    }
+
+
+register_handler("lops.search_usd_stage", _search_usd_stage)
+
+
+###### lops.find_unused_materials
+
+
+def _find_unused_materials(
+    node_path: str,
+    force_cook: bool = False,
+    **_: Any,
+) -> dict[str, Any]:
+    """Identify bound vs unassigned Material prims on a Solaris USD stage."""
+    stage = _get_lop_stage(node_path, force_cook=force_cook)
+    all_materials: list[str] = []
+    binding_counts: dict[str, int] = {}
+
+    traversal = (
+        stage.Traverse(Usd.TraverseInstanceProxies())
+        if hasattr(Usd, "TraverseInstanceProxies")
+        else stage.Traverse()
+    )
+    for prim in traversal:
+        ptype = str(prim.GetTypeName())
+        ppath = str(prim.GetPath())
+        if ptype == "Material":
+            all_materials.append(ppath)
+        elif ptype in ("Mesh", "BasisCurves", "Points", "Cube", "Sphere", "Cylinder", "Cone", "Capsule", "GeomSubset", "Xform"):
+            with contextlib.suppress(Exception):
+                mat, _ = UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial()
+                if mat:
+                    mpath = str(mat.GetPath())
+                    binding_counts[mpath] = binding_counts.get(mpath, 0) + 1
+
+    used = [
+        {"path": m, "bound_prim_count": binding_counts[m]}
+        for m in all_materials
+        if m in binding_counts
+    ]
+    unused = [m for m in all_materials if m not in binding_counts]
+    return {
+        "node_path": node_path,
+        "total_materials": len(all_materials),
+        "used_count": len(used),
+        "unused_count": len(unused),
+        "used": used,
+        "unused": unused,
+    }
+
+
+register_handler("lops.find_unused_materials", _find_unused_materials)

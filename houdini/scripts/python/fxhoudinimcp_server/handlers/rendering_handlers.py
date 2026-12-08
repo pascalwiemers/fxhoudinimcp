@@ -120,24 +120,38 @@ def render_viewport(
     if out_dir and not os.path.isdir(out_dir):
         os.makedirs(out_dir, exist_ok=True)
 
-    # Get the current scene viewer
-    scene_viewer = None
-    for pane_tab in hou.ui.paneTabs():
-        if pane_tab.type() == hou.paneTabType.SceneViewer:
-            scene_viewer = pane_tab
-            break
+    # Get the active scene viewer (prefer current tab)
+    viewers = [
+        pt for pt in hou.ui.paneTabs() if pt.type() == hou.paneTabType.SceneViewer
+    ]
+    scene_viewer = next(
+        (pt for pt in viewers if getattr(pt, "isCurrentTab", lambda: False)()),
+        viewers[0] if viewers else None,
+    )
 
     if scene_viewer is None:
         raise RuntimeError("No Scene Viewer pane found. A viewport must be open to capture.")
 
     viewport = scene_viewer.curViewport()
 
-    # Optionally set the camera
+    # Optionally set the camera (supports both /obj camera nodes and Solaris USD camera prims)
     if camera is not None:
         cam_node = hou.node(camera)
-        if cam_node is None:
-            raise ValueError(f"Camera node not found: {camera}")
-        viewport.setCamera(cam_node)
+        if cam_node is not None:
+            viewport.setCamera(cam_node)
+        else:
+            from fxhoudinimcp_server.handlers.viewport_handlers import _camera_prims, _viewer_stage
+
+            stage = _viewer_stage(scene_viewer)
+            prim = stage.GetPrimAtPath(camera) if stage is not None else None
+            if prim is None or not prim.IsValid() or str(prim.GetTypeName()) != "Camera":
+                extra = (
+                    f" Camera prims on stage: {_camera_prims(stage)}"
+                    if stage is not None
+                    else ""
+                )
+                raise ValueError(f"Camera node or USD camera prim not found: {camera}.{extra}")
+            viewport.setCamera(camera)
 
     cur_frame = hou.frame()
 
@@ -583,50 +597,98 @@ def _renderable(node_path: str) -> tuple[hou.Node, str, bool]:
 _BACKGROUND_RENDERS: dict[str, dict[str, Any]] = {}
 
 _BACKGROUND_SCRIPT = """
-import sys, hou
-hip, path, has_range, start, end, inc = sys.argv[1:7]
-hou.hipFile.load(hip, suppress_save_prompt=True, ignore_load_warnings=True)
-node = hou.node(path)
-if node is None:
-    raise SystemExit("node not found after load: " + path)
-if hasattr(node, "render"):
-    if has_range == "1":
-        node.render(frame_range=(float(start), float(end), float(inc)), verbose=True, output_progress=True)
+import os, sys, hou
+hip, orig_hip, cleanup_snap, path, has_range, start, end, inc = sys.argv[1:9]
+try:
+    hou.hipFile.load(hip, suppress_save_prompt=True, ignore_load_warnings=True)
+    if orig_hip and cleanup_snap == "1":
+        # Restore $HIP / $HIPFILE / $HIPNAME so relative caches & textures resolve properly.
+        safe_dir = os.path.dirname(orig_hip).replace('"', '\\\\"')
+        safe_file = orig_hip.replace('"', '\\\\"')
+        safe_name = os.path.splitext(os.path.basename(orig_hip))[0].replace('"', '\\\\"')
+        hou.hscript(f'set -g HIP = "{safe_dir}"')
+        hou.hscript(f'set -g HIPFILE = "{safe_file}"')
+        hou.hscript(f'set -g HIPNAME = "{safe_name}"')
+        hou.hscript("varchange")
+    node = hou.node(path)
+    if node is None:
+        raise SystemExit("node not found after load: " + path)
+    if hasattr(node, "render"):
+        if has_range == "1":
+            node.render(frame_range=(float(start), float(end), float(inc)), verbose=True, output_progress=True)
+        else:
+            node.render(verbose=True, output_progress=True)
     else:
-        node.render(verbose=True, output_progress=True)
-else:
-    # A button-pressed node (File Cache) takes its range from trange/f1..f3,
-    # which this branch never set: the whole playbar range was written.
-    if has_range == "1":
-        if node.parm("trange") is not None:
-            node.parm("trange").set(1)
-        for name, value in zip(("f1", "f2", "f3"), (start, end, inc)):
-            parm = node.parm(name)
-            if parm is not None:
-                if parm.keyframes():
-                    parm.deleteAllKeyframes()
-                parm.set(float(value))
-    node.parm("execute").pressButton()
-errors = list(node.errors())
-if errors:
-    sys.stderr.write("\\n".join(errors) + "\\n")
-    raise SystemExit(1)
+        if has_range == "1":
+            if node.parm("trange") is not None:
+                node.parm("trange").set(1)
+            for name, value in zip(("f1", "f2", "f3"), (start, end, inc)):
+                parm = node.parm(name)
+                if parm is not None:
+                    if parm.keyframes():
+                        parm.deleteAllKeyframes()
+                    parm.set(float(value))
+        node.parm("execute").pressButton()
+    errors = list(node.errors())
+    if errors:
+        sys.stderr.write("\\n".join(errors) + "\\n")
+        raise SystemExit(1)
+finally:
+    if cleanup_snap == "1":
+        try:
+            os.remove(hip)
+        except OSError:
+            pass
 """
 
 
-def _launch_background_render(node: hou.Node, frame_range: list | None) -> dict[str, Any]:
-    """Render from a fresh hython on the saved hip, like Houdini's own
-    "Render in Background", and return at once with how to follow it."""
-    if hou.hipFile.isNewFile():
-        raise ValueError("Save the hip first (save_scene): a background render loads it from disk")
-    hou.hipFile.save()
+def _launch_background_render(
+    node: hou.Node,
+    frame_range: list | None,
+    *,
+    use_snapshot: bool = True,
+) -> dict[str, Any]:
+    """Render from a fresh hython without overwriting the artist's open .hip."""
+    orig_hip = hou.hipFile.path()
+    cleanup_snap = "0"
+    if use_snapshot:
+        from fxhoudinimcp_server.handlers.scene_handlers import write_snapshot
+
+        snap = write_snapshot()
+        hip_to_load = snap["snapshot"]
+        cleanup_snap = "1"
+    else:
+        if hou.hipFile.isNewFile():
+            raise ValueError(
+                "Save the hip first (save_scene): a background render loads it from disk"
+            )
+        hou.hipFile.save()
+        hip_to_load = orig_hip
+
     hfs = hou.getenv("HFS") or ""
     hython = os.path.join(hfs, "bin", "hython.exe" if os.name == "nt" else "hython")
     if not os.path.exists(hython):
+        if cleanup_snap == "1":
+            with contextlib.suppress(OSError):
+                os.remove(hip_to_load)
         raise ValueError(f"hython not found at {hython}; cannot render in the background")
+
+    # Reap any finished prior record on the same node.
+    prev = _BACKGROUND_RENDERS.get(node.path())
+    if prev is not None:
+        with contextlib.suppress(Exception):
+            prev["proc"].poll()
+
     fd, log_path = tempfile.mkstemp(prefix="fxhoudinimcp_render_", suffix=".log")
-    log = os.fdopen(fd, "w")
-    args = [hython, "-c", _BACKGROUND_SCRIPT, hou.hipFile.path(), node.path()]
+    args = [
+        hython,
+        "-c",
+        _BACKGROUND_SCRIPT,
+        hip_to_load,
+        orig_hip,
+        cleanup_snap,
+        node.path(),
+    ]
     if frame_range is not None:
         inc = frame_range[2] if len(frame_range) > 2 else 1
         args += ["1", str(frame_range[0]), str(frame_range[1]), str(inc)]
@@ -635,16 +697,54 @@ def _launch_background_render(node: hou.Node, frame_range: list | None) -> dict[
     env = dict(os.environ)
     # Houdini 21 hython segfaults on the bundled OpenFX plugins; harmless elsewhere.
     env.setdefault("HOUDINI_DISABLE_OPENFX_DEFAULT_PATH", "1")
-    proc = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT, env=env)  # noqa: S603
+    with os.fdopen(fd, "w") as log:
+        proc = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT, env=env)  # noqa: S603
     record = {
         "pid": proc.pid,
         "proc": proc,
         "log": log_path,
         "started": time.time(),
         "frame_range": frame_range,
+        "snapshot": hip_to_load if cleanup_snap == "1" else None,
     }
     _BACKGROUND_RENDERS[node.path()] = record
     return record
+
+
+def cancel_render(node_path: str) -> dict[str, Any]:
+    """Terminate a running background render started via start_render(background=True)."""
+    record = _BACKGROUND_RENDERS.get(node_path)
+    if record is None:
+        return {
+            "success": False,
+            "node_path": node_path,
+            "message": f"No background render tracked for '{node_path}'.",
+        }
+    proc = record["proc"]
+    if proc.poll() is not None:
+        return {
+            "success": True,
+            "node_path": node_path,
+            "pid": record["pid"],
+            "already_finished": True,
+            "exit_code": proc.returncode,
+        }
+    proc.terminate()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+    if record.get("snapshot"):
+        with contextlib.suppress(OSError):
+            os.remove(record["snapshot"])
+    return {
+        "success": True,
+        "node_path": node_path,
+        "pid": record["pid"],
+        "cancelled": True,
+        "exit_code": proc.returncode,
+    }
 
 
 def _background_status(node_path: str) -> dict[str, Any] | None:
@@ -1073,5 +1173,6 @@ register_handler("rendering.get_render_settings", get_render_settings)
 register_handler("rendering.set_render_settings", set_render_settings)
 register_handler("rendering.create_render_node", create_render_node)
 register_handler("rendering.start_render", start_render)
+register_handler("rendering.cancel_render", cancel_render)
 register_handler("rendering.render_node_network", render_node_network)
 register_handler("rendering.get_render_progress", get_render_progress)

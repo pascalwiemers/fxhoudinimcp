@@ -1887,8 +1887,92 @@ def set_object_transform(
     return {"success": True, "node_path": node.path(), **applied}
 
 
+def set_node_comment(
+    node_path: str,
+    comment: str,
+    display: bool = True,
+) -> dict[str, Any]:
+    """Set a node's comment text and whether it is displayed in the network editor."""
+    node = _get_node(node_path)
+    node.setComment(str(comment))
+    with contextlib.suppress(Exception):
+        node.setGenericFlag(hou.nodeFlag.DisplayComment, bool(display))
+    return {
+        "success": True,
+        "node_path": node.path(),
+        "comment": node.comment(),
+        "display": bool(display),
+    }
+
+
+def branch_with_switch(
+    node_path: str,
+    offset: list[float] | None = None,
+    branch_name: str | None = None,
+    switch_name: str | None = None,
+    select_new: bool = True,
+) -> dict[str, Any]:
+    """Non-destructively copy *node_path* to the side and wire both into a switch node.
+
+    Ideal for A/B comparisons without overwriting the working node: input 0 of
+    the switch is the original node, input 1 is the new side-branch copy.
+    """
+    node = _get_node(node_path)
+    parent = node.parent()
+    if parent is None:
+        raise ValueError(f"Cannot branch root node: {node_path}")
+
+    dx, dy = (float(offset[0]), float(offset[1])) if offset and len(offset) == 2 else (4.0, 0.0)
+    orig_pos = node.position()
+    orig_display = False
+    orig_render = False
+    with contextlib.suppress(Exception):
+        orig_display = bool(node.isDisplayFlagSet())
+    with contextlib.suppress(Exception):
+        orig_render = bool(node.isRenderFlagSet())
+
+    copied_nodes = hou.copyNodesTo([node], parent)
+    if not copied_nodes:
+        raise RuntimeError(f"Failed to copy node '{node_path}'.")
+    copy = copied_nodes[0]
+    if branch_name:
+        copy.setName(branch_name, unique_name=True)
+    copy.setPosition(hou.Vector2(orig_pos[0] + dx, orig_pos[1] + dy))
+    mark_placed(copy)
+
+    switch = parent.createNode("switch", switch_name or f"{node.name()}_compare")
+    switch.setPosition(hou.Vector2(orig_pos[0] + dx * 0.5, orig_pos[1] - 2.0))
+    mark_placed(switch)
+    switch.setInput(0, node)
+    switch.setInput(1, copy)
+
+    idx_parm = switch.parm("input") or switch.parm("index") or switch.parm("which")
+    selected_index = 1 if select_new else 0
+    if idx_parm is not None:
+        idx_parm.set(selected_index)
+
+    if orig_display:
+        with contextlib.suppress(Exception):
+            switch.setDisplayFlag(True)
+    if orig_render:
+        with contextlib.suppress(Exception):
+            switch.setRenderFlag(True)
+
+    _focus_network_editor(switch)
+
+    return {
+        "success": True,
+        "original_path": node.path(),
+        "branch_path": copy.path(),
+        "switch_path": switch.path(),
+        "selected_input": selected_index,
+    }
+
+
 ###### Registration
 
+register_handler("nodes.set_node_comment", set_node_comment)
+register_handler("nodes.branch_with_switch", branch_with_switch)
 register_handler("nodes.create_network_box", create_network_box)
 register_handler("nodes.create_sticky_note", create_sticky_note)
 register_handler("nodes.set_object_transform", set_object_transform)

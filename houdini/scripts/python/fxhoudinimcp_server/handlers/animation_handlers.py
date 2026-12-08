@@ -8,6 +8,7 @@ from __future__ import annotations
 
 # Built-in
 import math
+from typing import Any
 
 # Third-party
 import hou
@@ -312,8 +313,98 @@ def _playbar_control(
     }
 
 
+###### animation.sample_transforms
+
+
+def _sample_transforms(
+    node_paths: list[str],
+    frames: list[float] | None = None,
+    lop_node_path: str | None = None,
+    **_: Any,
+) -> dict[str, Any]:
+    """Sample world transforms for one or more OBJ nodes or USD prims across frames.
+
+    Restores the original playbar frame afterwards. When *lop_node_path* is
+    provided, *node_paths* are interpreted as USD prim paths on that LOP's
+    stage (evaluated via UsdGeom.XformCache at each frame's Usd.TimeCode).
+    """
+    if not node_paths:
+        raise ValueError("node_paths must be a non-empty list.")
+    sample_frames = [float(f) for f in frames] if frames else [float(hou.frame())]
+
+    if lop_node_path:
+        from pxr import Usd, UsdGeom
+
+        lop = hou.node(lop_node_path)
+        if lop is None or not hasattr(lop, "stage"):
+            raise hou.OperationFailed(f"LOP node not found: {lop_node_path}")
+        stage = lop.stage()
+        if stage is None:
+            raise hou.OperationFailed(f"LOP node has no stage: {lop_node_path}")
+        samples: dict[str, list[dict[str, Any]]] = {p: [] for p in node_paths}
+        for fr in sample_frames:
+            cache = UsdGeom.XformCache(Usd.TimeCode(fr))
+            for prim_path in node_paths:
+                prim = stage.GetPrimAtPath(prim_path)
+                if not prim or not prim.IsValid():
+                    samples[prim_path].append({"frame": fr, "error": "prim not found"})
+                    continue
+                mat = cache.GetLocalToWorldTransform(prim)
+                t = mat.ExtractTranslation()
+                samples[prim_path].append(
+                    {
+                        "frame": fr,
+                        "translate": [round(float(t[0]), 5), round(float(t[1]), 5), round(float(t[2]), 5)],
+                        "matrix": [[round(float(v), 5) for v in row] for row in mat],
+                    }
+                )
+        return {
+            "mode": "usd",
+            "lop_node_path": lop_node_path,
+            "frames": sample_frames,
+            "samples": samples,
+        }
+
+    # OBJ mode
+    original_frame = hou.frame()
+    samples = {p: [] for p in node_paths}
+    try:
+        for fr in sample_frames:
+            hou.setFrame(fr)
+            for path in node_paths:
+                node = hou.node(path)
+                if node is None:
+                    samples[path].append({"frame": fr, "error": "node not found"})
+                    continue
+                if not hasattr(node, "worldTransform"):
+                    samples[path].append({"frame": fr, "error": "node has no worldTransform()"})
+                    continue
+                mat = node.worldTransform()
+                t = mat.extractTranslates()
+                r = mat.extractRotates()
+                s = mat.extractScales()
+                samples[path].append(
+                    {
+                        "frame": fr,
+                        "translate": [round(float(v), 5) for v in t],
+                        "rotate": [round(float(v), 5) for v in r],
+                        "scale": [round(float(v), 5) for v in s],
+                    }
+                )
+    finally:
+        hou.setFrame(original_frame)
+
+    return {
+        "mode": "obj",
+        "frames": sample_frames,
+        "restored_frame": original_frame,
+        "samples": samples,
+    }
+
+
 ###### Registration
 
+register_handler("animation.sample_transforms", _sample_transforms)
 register_handler("animation.set_keyframe", _set_keyframe)
 register_handler("animation.set_keyframes", _set_keyframes)
 register_handler("animation.delete_keyframe", _delete_keyframe)

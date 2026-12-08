@@ -259,6 +259,17 @@ async def get_render_progress(ctx: Context, node_path: str) -> dict:
     return await bridge.execute("rendering.get_render_progress", {"node_path": node_path})
 
 
+@mcp.tool()
+async def cancel_render(ctx: Context, node_path: str) -> dict:
+    """Terminate a running background render started with start_render(background=True).
+
+    Args:
+        node_path: The node path passed to start_render.
+    """
+    bridge = _get_bridge(ctx)
+    return await bridge.execute("rendering.cancel_render", {"node_path": node_path})
+
+
 def _hython_for(version: str | None):
     """The installed hython of the running Houdini's build, else the default one."""
     for hython in find_all_hython():

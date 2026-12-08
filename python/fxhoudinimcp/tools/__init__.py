@@ -1,35 +1,22 @@
 """MCP tool modules for FXHoudini-MCP.
 
-Importing this package registers all MCP tools with the FastMCP server.
-Each submodule uses the `@mcp.tool()` decorator at import time.
+Importing this package registers the enabled MCP tools with the server.
+Each submodule uses the ``@mcp.tool()`` decorator at import time.
+
+Set ``FXHOUDINIMCP_TOOLSETS`` (e.g. ``studio``, ``solaris``, ``core``, or
+``studio,+dops,-shelf``) to load only a subset of modules and reduce LLM schema
+token overhead. Defaults to all modules when unset.
 """
 
 from __future__ import annotations
 
-# Internal. Importing a tool module registers its tools on mcp.
-from fxhoudinimcp.tools import (
-    animation,  # noqa: F401
-    cache,  # noqa: F401
-    chops,  # noqa: F401
-    code,  # noqa: F401
-    context,  # noqa: F401
-    cops,  # noqa: F401
-    dops,  # noqa: F401
-    geometry,  # noqa: F401
-    graph,  # noqa: F401
-    hda,  # noqa: F401
-    help,  # noqa: F401
-    lops,  # noqa: F401
-    materials,  # noqa: F401
-    nodes,  # noqa: F401
-    parameters,  # noqa: F401
-    rendering,  # noqa: F401
-    scene,  # noqa: F401
-    session,  # noqa: F401
-    shelf,  # noqa: F401
-    takes,  # noqa: F401
-    tops,  # noqa: F401
-    vex,  # noqa: F401
-    viewport,  # noqa: F401
-    workflows,  # noqa: F401
-)
+# Built-in
+import importlib
+
+# Internal
+from fxhoudinimcp.toolsets import ALL_MODULES, enabled_modules
+
+_selected = enabled_modules()
+for _mod_name in ALL_MODULES:
+    if _mod_name in _selected:
+        importlib.import_module(f"fxhoudinimcp.tools.{_mod_name}")

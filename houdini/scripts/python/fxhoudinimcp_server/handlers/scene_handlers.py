@@ -790,3 +790,187 @@ register_handler("scene.load_scene", load_scene)
 register_handler("scene.import_file", import_file)
 register_handler("scene.export_file", export_file)
 register_handler("scene.get_context_info", get_context_info)
+
+
+###### scene.save_backup_copy
+
+
+def save_backup_copy(file_path: str) -> dict:
+    """Write a copy of the live session to *file_path* without renaming the open .hip.
+
+    Uses HScript ``mwrite -n`` so the current session keeps its path and
+    ``hasUnsavedChanges()`` state — safe for checkpoints or handing a copy to
+    another fleet machine.
+    """
+    expanded = hou.text.expandString(file_path)
+    require_inside_project_root(expanded, "backup hip file")
+    parent_dir = os.path.dirname(expanded)
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+    safe_path = expanded.replace("\\", "/").replace('"', '\\"')
+    _, error = hou.hscript(f'mwrite -n "{safe_path}"')
+    if error.strip() or not os.path.isfile(expanded):
+        raise hou.OperationFailed(
+            f"Could not write backup copy to {expanded}: {error.strip() or 'no file written'}"
+        )
+    return {
+        "success": True,
+        "backup_path": expanded,
+        "active_hip_file": hou.hipFile.path(),
+        "has_unsaved_changes": hou.hipFile.hasUnsavedChanges(),
+    }
+
+
+register_handler("scene.save_backup_copy", save_backup_copy)
+
+
+###### scene.save_next_version
+
+
+def save_next_version(suffix: str | None = None) -> dict:
+    """Save the open scene as the next free version (e.g. shot_v02.hiplc -> shot_v03.hiplc).
+
+    Preserves the file's extension (.hip/.hiplc/.hipnc) and never overwrites an
+    existing version file on disk (skips ahead to the next unused number).
+    """
+    import re
+
+    current = hou.hipFile.path()
+    if hou.hipFile.isNewFile() or not current or os.path.basename(current).startswith("untitled"):
+        raise ValueError(
+            "Current scene has never been saved. Save it once with save_scene(file_path) first."
+        )
+
+    directory = os.path.dirname(current)
+    filename = os.path.basename(current)
+    stem, ext = os.path.splitext(filename)
+
+    match = re.search(r"([._-]?[vV])(\d+)$", stem)
+    if match:
+        prefix = stem[: match.start()]
+        marker = match.group(1)
+        width = len(match.group(2))
+        num = int(match.group(2)) + 1
+    else:
+        prefix = stem
+        marker = "_v"
+        width = 2
+        num = 1
+
+    extra = f"_{suffix.strip('_ ')}" if suffix and suffix.strip() else ""
+    while True:
+        candidate = os.path.join(directory, f"{prefix}{marker}{num:0{width}d}{extra}{ext}")
+        if not os.path.exists(candidate):
+            break
+        num += 1
+
+    require_inside_project_root(candidate, "versioned hip file")
+    hou.hipFile.save(file_name=candidate)
+    return {
+        "success": True,
+        "previous_hip": current,
+        "hip_file": hou.hipFile.path(),
+        "version": num,
+    }
+
+
+register_handler("scene.save_next_version", save_next_version)
+
+
+###### scene.collect_scene_assets
+
+
+def collect_scene_assets(
+    dest_dir: str | None = None,
+    dry_run: bool = True,
+    copy_hip: bool = True,
+) -> dict:
+    """Audit (and optionally package) the open .hip and all referenced files/textures.
+
+    Reads ``hou.fileReferences()`` to list existing vs missing external files.
+    When ``dry_run=False`` and *dest_dir* is given, copies the live .hip (via
+    ``save_backup_copy``, leaving the open session untouched) and every
+    existing referenced file into ``<dest_dir>/assets/``.
+    """
+    import shutil
+
+    existing: list[dict] = []
+    missing: list[dict] = []
+    seen_paths: set[str] = set()
+
+    for parm, raw_path in hou.fileReferences():
+        if not raw_path or raw_path.startswith("op:") or raw_path.startswith("opdef:"):
+            continue
+        expanded = hou.text.expandString(raw_path)
+        if not expanded or expanded in seen_paths:
+            continue
+        seen_paths.add(expanded)
+        entry = {
+            "parm": parm.path() if parm is not None else None,
+            "raw_path": raw_path,
+            "expanded_path": expanded,
+        }
+        if os.path.isfile(expanded):
+            with contextlib.suppress(OSError):
+                entry["size_bytes"] = os.path.getsize(expanded)
+            existing.append(entry)
+        else:
+            missing.append(entry)
+
+    result: dict = {
+        "success": True,
+        "dry_run": bool(dry_run),
+        "hip_file": hou.hipFile.path(),
+        "existing_count": len(existing),
+        "missing_count": len(missing),
+        "existing": existing,
+        "missing": missing,
+    }
+
+    if dry_run:
+        return result
+
+    if not dest_dir:
+        raise ValueError("dest_dir is required when dry_run=False.")
+    expanded_dest = hou.text.expandString(dest_dir)
+    require_inside_project_root(expanded_dest, "destination directory")
+    assets_dir = os.path.join(expanded_dest, "assets")
+    os.makedirs(assets_dir, exist_ok=True)
+
+    copied: list[dict] = []
+    copy_errors: list[str] = []
+
+    if copy_hip:
+        hip_name = os.path.basename(hou.hipFile.path()) or "scene.hip"
+        hip_dest = os.path.join(expanded_dest, hip_name)
+        save_backup_copy(hip_dest)
+        result["copied_hip"] = hip_dest
+
+    used_names: dict[str, int] = {}
+    for item in existing:
+        src = item["expanded_path"]
+        base = os.path.basename(src)
+        count = used_names.get(base, 0)
+        used_names[base] = count + 1
+        if count:
+            stem, ext = os.path.splitext(base)
+            target_name = f"{stem}_{count}{ext}"
+        else:
+            target_name = base
+        dst = os.path.join(assets_dir, target_name)
+        try:
+            shutil.copy2(src, dst)
+            copied.append({"src": src, "dst": dst})
+        except OSError as exc:
+            copy_errors.append(f"{src}: {exc}")
+
+    result["dest_dir"] = expanded_dest
+    result["copied_count"] = len(copied)
+    result["copied"] = copied
+    if copy_errors:
+        result["copy_errors"] = copy_errors
+        result["success"] = False
+    return result
+
+
+register_handler("scene.collect_scene_assets", collect_scene_assets)

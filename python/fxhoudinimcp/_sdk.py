@@ -33,6 +33,58 @@ except ImportError:  # pragma: no cover - depends on the installed mcp
 
     _SDK_V2 = False
 
+try:
+    from mcp.types import ImageContent as ImageContent
+    from mcp.types import TextContent as TextContent
+    from mcp.types import ToolAnnotations as ToolAnnotations
+except ImportError:  # pragma: no cover
+    ImageContent = None  # type: ignore[assignment,misc]
+    TextContent = None  # type: ignore[assignment,misc]
+    ToolAnnotations = None  # type: ignore[assignment,misc]
+
+
+def make_tool_annotations(
+    *,
+    read_only: bool = False,
+    destructive: bool = False,
+    idempotent: bool = False,
+    open_world: bool = False,
+):
+    """Build a ``ToolAnnotations`` object compatible with both mcp 1.x and 2.x."""
+    if ToolAnnotations is None:
+        return None
+    fields = getattr(ToolAnnotations, "model_fields", {})
+    if "read_only_hint" in fields:
+        return ToolAnnotations(
+            read_only_hint=read_only,
+            destructive_hint=destructive,
+            idempotent_hint=idempotent,
+            open_world_hint=open_world,
+        )
+    return ToolAnnotations(
+        readOnlyHint=read_only,
+        destructiveHint=destructive,
+        idempotentHint=idempotent,
+        openWorldHint=open_world,
+    )
+
+
+def make_image_content(*, data: str, mime_type: str = "image/png"):
+    """Build an MCP ``ImageContent`` compatible with both mcp 1.x and 2.x."""
+    if ImageContent is None:
+        return {"type": "image", "data": data, "mimeType": mime_type}
+    fields = getattr(ImageContent, "model_fields", {})
+    if "mime_type" in fields:
+        return ImageContent(type="image", data=data, mime_type=mime_type)
+    return ImageContent(type="image", data=data, mimeType=mime_type)
+
+
+def make_text_content(text: str):
+    """Build an MCP ``TextContent`` compatible with both mcp 1.x and 2.x."""
+    if TextContent is None:
+        return {"type": "text", "text": text}
+    return TextContent(type="text", text=text)
+
 
 def run_server(server, *, transport: str) -> None:
     """Run the server; on SDK 2, HTTP without protocol sessions.
@@ -119,7 +171,11 @@ def unknown_argument_message(tool: str, unknown: list[str], accepted: set[str]) 
     return f"{tool} does not take {', '.join(parts)}. Accepted arguments: {ordered}."
 
 
-def forbid_unknown_arguments(server, name: str) -> None:
+def forbid_unknown_arguments(
+    server,
+    name: str,
+    aliases: dict[str, str] | None = None,
+) -> None:
     """Make tool ``name`` refuse arguments it does not declare.
 
     The SDK's argument model ignores extra keys, so a misspelled filter
@@ -134,14 +190,27 @@ def forbid_unknown_arguments(server, name: str) -> None:
     to find ``name`` in the schema. A before-validator on a subclass of the
     tool's model refuses first, with the closest accepted names and the full
     list (unknown_argument_message).
+
+    Optional *aliases* map known high-friction synonyms (e.g. ``parameters`` ->
+    ``params``) onto the canonical field before strict validation runs.
     """
     tool = server._tool_manager.get_tool(name)
     base = tool.fn_metadata.arg_model
     accepted = set(base.model_fields)
     accepted |= {field.alias for field in base.model_fields.values() if field.alias}
+    alias_map = {k: v for k, v in (aliases or {}).items() if v in accepted and k not in accepted}
 
     def refuse_unknown(cls, data):
         if isinstance(data, dict):
+            if alias_map:
+                remapped = None
+                for alias_key, canonical in alias_map.items():
+                    if alias_key in data and canonical not in data:
+                        if remapped is None:
+                            remapped = dict(data)
+                        remapped[canonical] = remapped.pop(alias_key)
+                if remapped is not None:
+                    data = remapped
             unknown = sorted(key for key in data if key not in accepted)
             if unknown:
                 raise ValueError(unknown_argument_message(name, unknown, accepted))
@@ -162,10 +231,16 @@ def forbid_unknown_arguments(server, name: str) -> None:
 
 __all__ = [
     "Context",
+    "ImageContent",
     "Server",
+    "TextContent",
+    "ToolAnnotations",
     "build_server",
     "run_server",
     "report_progress",
     "forbid_unknown_arguments",
+    "make_image_content",
+    "make_text_content",
+    "make_tool_annotations",
     "unknown_argument_message",
 ]

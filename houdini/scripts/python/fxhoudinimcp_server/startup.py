@@ -15,6 +15,7 @@ import urllib.request
 
 _server_started = False
 _port = 8100
+_stopped_explicitly = False
 
 # True while an auto-start readiness check is still in flight on a worker
 # thread, so a menu click during startup does not start a second server.
@@ -163,7 +164,7 @@ def start(
             would stall Houdini's UI; readiness is then confirmed on a worker
             thread and failure is printed rather than raised.
     """
-    global _server_started, _port, _starting
+    global _server_started, _port, _starting, _stopped_explicitly
 
     if _server_started:
         print("[fxhoudinimcp] Server already running")
@@ -171,6 +172,7 @@ def start(
     if _starting:
         print("[fxhoudinimcp] Server is still starting")
         return
+    _stopped_explicitly = False
 
     base = port or int(os.environ.get("FXHOUDINIMCP_PORT", "8100"))
     _port = _pick_free_port(base)
@@ -292,15 +294,25 @@ def _confirm_ready_async(run_error: Exception | None) -> None:
 
 
 def stop() -> None:
-    """Stop the FXHoudini-MCP server."""
-    global _server_started
+    """Stop the FXHoudini-MCP server.
+
+    We do not call ``hwebserver.requestShutdown()`` because that would also
+    stop Houdini's built-in web server. Instead we set ``_stopped_explicitly``
+    so ``hwebserver_app`` refuses incoming requests with HTTP 503 until
+    ``start()`` is called again.
+    """
+    global _server_started, _stopped_explicitly
+    _stopped_explicitly = True
     if not _server_started:
         return
 
-    # Note: we don't call hwebserver.requestShutdown() because that would
-    # kill Houdini's built-in web server too. We just mark ourselves as stopped.
     _server_started = False
-    print("[fxhoudinimcp] Server stopped")
+    print("[fxhoudinimcp] Server stopped (requests refused with 503)")
+
+
+def is_stopped() -> bool:
+    """True after stop() was explicitly called and before start() ran again."""
+    return _stopped_explicitly
 
 
 def is_running() -> bool:

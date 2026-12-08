@@ -697,6 +697,15 @@ def set_viewport_renderer(
 
     before = _current()
     attempts: list[str] = []
+    def _hscript_set_renderer():
+        in_lops = False
+        with contextlib.suppress(Exception):
+            in_lops = scene_viewer.pwd().childTypeCategory() == hou.lopNodeTypeCategory()
+        ctx_name = "solaris" if in_lops else "world"
+        viewer_path = f"{hou.ui.curDesktop().name()}.{scene_viewer.name()}.{ctx_name}.{viewport.name()}"
+        safe_name = matched_name.replace('"', '\\"')
+        return hou.hscript(f'viewdisplay -R "{safe_name}" {viewer_path}')
+
     for label, apply in (
         ("setHydraRenderer", lambda: scene_viewer.setHydraRenderer(matched_name)),
         (
@@ -705,7 +714,7 @@ def set_viewport_renderer(
         ),
         (
             "hscript viewdisplay",
-            lambda: hou.hscript(f'viewdisplay -R "{matched_name}" {viewport.name()}'),
+            _hscript_set_renderer,
         ),
     ):
         try:
@@ -1270,9 +1279,15 @@ def _find_scene_viewer(pane_name: str = None):
             )
         return pane_tab
 
-    for pane_tab in hou.ui.paneTabs():
-        if pane_tab.type() == hou.paneTabType.SceneViewer:
-            return pane_tab
+    viewers = [
+        pt for pt in hou.ui.paneTabs() if pt.type() == hou.paneTabType.SceneViewer
+    ]
+    for pane_tab in viewers:
+        with contextlib.suppress(Exception):
+            if pane_tab.isCurrentTab():
+                return pane_tab
+    if viewers:
+        return viewers[0]
 
     raise RuntimeError("No Scene Viewer pane found.")
 

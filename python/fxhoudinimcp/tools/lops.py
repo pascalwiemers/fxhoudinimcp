@@ -638,3 +638,122 @@ async def create_light_rig(
             "intensity_mult": intensity_mult,
         },
     )
+
+
+@mcp.tool()
+async def inspect_vop_network(
+    ctx: Context,
+    subnet_path: str,
+    include_default_parms: bool = False,
+    max_nodes: int = 200,
+) -> dict:
+    """Inspect an entire MaterialX / Karma / VOP shader subnet in a single call.
+
+    Returns every child node, named VOP input/output connections, non-default
+    parameters, referenced texture file paths, and promoted spare interface
+    parameters.
+
+    Args:
+        subnet_path: Path to the MaterialX/VOP subnet or Material Library.
+        include_default_parms: Include parameters still at their defaults.
+        max_nodes: Cap on child nodes returned (default 200).
+    """
+    bridge = _get_bridge(ctx)
+    return await bridge.execute(
+        "lops.inspect_vop_network",
+        {
+            "subnet_path": subnet_path,
+            "include_default_parms": include_default_parms,
+            "max_nodes": max_nodes,
+        },
+    )
+
+
+@mcp.tool()
+async def inspect_render_stage(
+    ctx: Context,
+    node_path: str,
+    force_cook: bool = False,
+) -> dict:
+    """Audit a Solaris/Karma render stage in a single call.
+
+    Returns cameras, lights, RenderSettings (Karma XPU/CPU engine, samples,
+    denoiser, resolution, camera target), RenderProducts (output paths),
+    RenderVars (AOVs/LPEs), and the active Hydra viewport delegate.
+
+    Args:
+        node_path: LOP node whose USD stage to inspect.
+        force_cook: Force-cook the LOP first (safe in Manual update mode).
+    """
+    bridge = _get_bridge(ctx)
+    return await bridge.execute(
+        "lops.inspect_render_stage",
+        {"node_path": node_path, "force_cook": force_cook},
+    )
+
+
+@mcp.tool()
+async def search_usd_stage(
+    ctx: Context,
+    node_path: str,
+    prim_type: str | None = None,
+    attr_pattern: str | None = None,
+    value_pattern: str | None = None,
+    path_pattern: str | None = None,
+    resolve_bindings: bool = False,
+    check_time_samples: bool = False,
+    limit: int = 100,
+    force_cook: bool = False,
+) -> dict:
+    """Search across a composed USD stage (including instance proxies) in one call.
+
+    Filter by prim type, path glob, attribute name glob/substring, or attribute
+    value substring; optionally resolve bound materials and time-sample counts.
+
+    Args:
+        node_path: LOP node whose USD stage to search.
+        prim_type: Substring match on USD prim type (e.g. "Mesh", "Camera", "Material").
+        attr_pattern: Glob or substring on attribute name (e.g. "*denoiser*", "primvars:*").
+        value_pattern: Case-insensitive substring on attribute values.
+        path_pattern: Glob on prim path (e.g. "/world/props/*").
+        resolve_bindings: Include each matched prim's computed bound material.
+        check_time_samples: Report time-sample count alongside matched attribute values.
+        limit: Max matching prims to return (default 100).
+        force_cook: Force-cook the LOP first (safe in Manual update mode).
+    """
+    bridge = _get_bridge(ctx)
+    params: dict[str, Any] = {
+        "node_path": node_path,
+        "resolve_bindings": resolve_bindings,
+        "check_time_samples": check_time_samples,
+        "limit": limit,
+        "force_cook": force_cook,
+    }
+    if prim_type is not None:
+        params["prim_type"] = prim_type
+    if attr_pattern is not None:
+        params["attr_pattern"] = attr_pattern
+    if value_pattern is not None:
+        params["value_pattern"] = value_pattern
+    if path_pattern is not None:
+        params["path_pattern"] = path_pattern
+    return await bridge.execute("lops.search_usd_stage", params)
+
+
+@mcp.tool()
+async def find_unused_materials(
+    ctx: Context,
+    node_path: str,
+    force_cook: bool = False,
+) -> dict:
+    """List bound vs unassigned Material prims on a Solaris USD stage.
+
+    Args:
+        node_path: LOP node whose composed stage to audit.
+        force_cook: Force-cook the LOP first (safe in Manual update mode).
+    """
+    bridge = _get_bridge(ctx)
+    return await bridge.execute(
+        "lops.find_unused_materials",
+        {"node_path": node_path, "force_cook": force_cook},
+    )

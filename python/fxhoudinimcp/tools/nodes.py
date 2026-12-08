@@ -706,3 +706,57 @@ async def set_object_transform(
     if parent is not None:
         params["parent"] = parent
     return await bridge.execute("nodes.set_object_transform", params)
+
+
+@mcp.tool()
+async def set_node_comment(
+    ctx: Context,
+    node_path: str,
+    comment: str,
+    display: bool = True,
+) -> dict:
+    """Set a node's comment text and whether it is displayed in the network editor.
+
+    Args:
+        ctx: MCP context.
+        node_path: Absolute path of the node.
+        comment: Comment text to attach.
+        display: Show the comment badge beside the node in the network editor.
+    """
+    bridge = _get_bridge(ctx)
+    return await bridge.execute(
+        "nodes.set_node_comment",
+        {"node_path": node_path, "comment": comment, "display": display},
+    )
+
+
+@mcp.tool()
+async def branch_with_switch(
+    ctx: Context,
+    node_path: str,
+    offset: list[float] | None = None,
+    branch_name: str | None = None,
+    switch_name: str | None = None,
+    select_new: bool = True,
+) -> dict:
+    """Copy a node to the side and wire original (input 0) + copy (input 1) into a switch.
+
+    Enables non-destructive A/B comparison without overwriting the working branch.
+
+    Args:
+        ctx: MCP context.
+        node_path: Node to branch off.
+        offset: [dx, dy] network offset for the copied node (default [4.0, 0.0]).
+        branch_name: Optional name for the copied branch node.
+        switch_name: Optional name for the comparison switch node.
+        select_new: If True (default), select input 1 (the new branch); else input 0.
+    """
+    bridge = _get_bridge(ctx)
+    params: dict[str, Any] = {"node_path": node_path, "select_new": select_new}
+    if offset is not None:
+        params["offset"] = offset
+    if branch_name is not None:
+        params["branch_name"] = branch_name
+    if switch_name is not None:
+        params["switch_name"] = switch_name
+    return await bridge.execute("nodes.branch_with_switch", params)

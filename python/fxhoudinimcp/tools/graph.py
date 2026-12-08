@@ -308,3 +308,56 @@ async def get_cook_status(ctx: Context, node_path: str = "/obj") -> dict:
     """
     bridge = _get_bridge(ctx)
     return await bridge.execute("graph.get_cook_status", {"node_path": node_path})
+
+
+@mcp.tool()
+async def cook_node(
+    ctx: Context,
+    node_path: str,
+    frame: float | None = None,
+    force: bool = True,
+) -> dict:
+    """Force-cook a single node (SOP, LOP, COP, ROP, OBJ), even in Manual update mode.
+
+    Restores the playbar frame if *frame* is given and never changes Houdini's
+    global update mode. Use this before reading geometry or USD stage data when
+    the user works in Manual update mode.
+
+    Args:
+        node_path: Absolute path of the node to cook.
+        frame: Optional frame to evaluate at (original frame is restored).
+        force: Force a full recook even if clean (default True).
+    """
+    bridge = _get_bridge(ctx)
+    params: dict[str, Any] = {"node_path": node_path, "force": force}
+    if frame is not None:
+        params["frame"] = frame
+    return await bridge.execute("graph.cook_node", params)
+
+
+@mcp.tool()
+async def get_network_snapshot(
+    ctx: Context,
+    parent_path: str,
+    include_parms: bool = True,
+    max_nodes: int = 250,
+) -> dict:
+    """Read-only atomic snapshot of a network's nodes, wires, positions, flags, and parm hashes.
+
+    Use this for reviews, audits, or before/after comparisons in a single call
+    instead of calling get_node_info/get_parameters per node.
+
+    Args:
+        parent_path: Network path to snapshot (e.g. "/stage" or "/obj/geo1").
+        include_parms: Include spare parm names and a SHA-1 hash of non-default parms.
+        max_nodes: Maximum children to return (default 250).
+    """
+    bridge = _get_bridge(ctx)
+    return await bridge.execute(
+        "graph.get_network_snapshot",
+        {
+            "parent_path": parent_path,
+            "include_parms": include_parms,
+            "max_nodes": max_nodes,
+        },
+    )

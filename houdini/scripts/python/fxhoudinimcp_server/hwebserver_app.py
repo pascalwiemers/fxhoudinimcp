@@ -14,6 +14,7 @@ value HOM cannot serialise degrades instead of collapsing into an opaque 500.
 from __future__ import annotations
 
 # Built-in
+import hmac
 import json
 import os
 import traceback
@@ -22,7 +23,7 @@ import traceback
 import hwebserver
 
 # Internal
-from fxhoudinimcp_server import dialogs, dispatcher
+from fxhoudinimcp_server import dialogs, dispatcher, startup
 from fxhoudinimcp_server.serialize import json_default
 
 ###### Registration
@@ -96,7 +97,9 @@ def _foreign_request_reason(request) -> str | None:
     a cross-origin POST and the MCP bridge never does, so the header alone is
     the tell. The ``Host`` check closes DNS rebinding, where a hostname the
     attacker controls resolves to 127.0.0.1: unless FXHOUDINIMCP_BIND was
-    widened on purpose, only a loopback host name is served.
+    widened beyond loopback on purpose, only a loopback host name is served.
+    When ``FXHOUDINIMCP_TOKEN`` is set, a matching ``Authorization: Bearer``
+    token is also required.
     """
     try:
         headers = {str(k).lower(): str(v) for k, v in dict(request.headers()).items()}
@@ -108,7 +111,16 @@ def _foreign_request_reason(request) -> str | None:
             f"browsers are not clients of this endpoint"
         )
 
-    if os.environ.get("FXHOUDINIMCP_BIND", "127.0.0.1") != "127.0.0.1":
+    expected_token = os.environ.get("FXHOUDINIMCP_TOKEN", "").strip()
+    if expected_token:
+        auth = headers.get("authorization", "")
+        prefix = "bearer "
+        supplied = auth[len(prefix) :].strip() if auth.lower().startswith(prefix) else ""
+        if not supplied or not hmac.compare_digest(supplied, expected_token):
+            return "missing or invalid Authorization bearer token"
+
+    bind_addr = os.environ.get("FXHOUDINIMCP_BIND", "127.0.0.1").strip().lower()
+    if bind_addr not in _LOOPBACK_HOSTS:
         return None
     try:
         host = str(request.host())
@@ -123,6 +135,19 @@ def _foreign_request_reason(request) -> str | None:
 def _forbidden(reason: str) -> hwebserver.Response:
     body = json.dumps({"status": "error", "error": {"code": "FORBIDDEN_ORIGIN", "message": reason}})
     return hwebserver.Response(body.encode("utf-8"), 403, "application/json")
+
+
+def _stopped_response() -> hwebserver.Response:
+    body = json.dumps(
+        {
+            "status": "error",
+            "error": {
+                "code": "SERVER_STOPPED",
+                "message": "FXHoudini-MCP server is stopped in Houdini. Start it from the MCP menu.",
+            },
+        }
+    )
+    return hwebserver.Response(body.encode("utf-8"), 503, "application/json")
 
 
 ###### Endpoints
@@ -141,6 +166,8 @@ def execute(request, command="", params=None, request_id=""):
     reason = _foreign_request_reason(request)
     if reason is not None:
         return _forbidden(reason)
+    if startup.is_stopped():
+        return _stopped_response()
     if params is None:
         params = {}
 
@@ -151,19 +178,12 @@ def execute(request, command="", params=None, request_id=""):
 
 @_api_function("mcp")
 def health(request):
-    """Liveness check. Deliberately free of any hou.* access.
-
-    This is what startup polls to decide the server is ready, and hwebserver
-    serves it from a worker thread. Touching HOM here deadlocks a GUI session:
-    the main thread is inside startup's readiness loop and so is not running
-    Houdini's event loop, while HOM access from the worker needs precisely
-    that main thread to make progress. Neither side can advance.
-
-    Version comes from the environment for the same reason -- Houdini exports
-    HOUDINI_VERSION, so reporting it costs no HOM call. Anything needing the
-    scene itself belongs in session_info. An open dialog window is named
-    from a float the main thread's timer writes (dialogs.py): no HOM either.
-    """
+    """Liveness check. Deliberately free of any hou.* access."""
+    reason = _foreign_request_reason(request)
+    if reason is not None:
+        return _forbidden(reason)
+    if startup.is_stopped():
+        return _stopped_response()
     payload = {
         "status": "ok",
         "pid": os.getpid(),
@@ -176,15 +196,21 @@ def health(request):
 
 @_api_function("mcp")
 def session_info(request):
-    """Scene-level session details, marshalled to the main thread.
-
-    Separate from health because this does touch HOM: it goes through the
-    normal dispatch path, so it is only safe once the session is idle.
-    """
+    """Scene-level session details, marshalled to the main thread."""
+    reason = _foreign_request_reason(request)
+    if reason is not None:
+        return _forbidden(reason)
+    if startup.is_stopped():
+        return _stopped_response()
     return _json_response(dispatcher.dispatch("scene.get_scene_info", {}))
 
 
 @_api_function("mcp")
 def list_commands(request):
     """List all registered command names for introspection."""
+    reason = _foreign_request_reason(request)
+    if reason is not None:
+        return _forbidden(reason)
+    if startup.is_stopped():
+        return _stopped_response()
     return {"commands": dispatcher.list_commands()}

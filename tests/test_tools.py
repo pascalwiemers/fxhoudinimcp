@@ -197,15 +197,15 @@ class TestCodeTools:
 
     @pytest.mark.asyncio
     async def test_justification_required_in_schemas(self):
-        """The schema must force clients to articulate why VEX/Python."""
+        """create_wrangle requires justification; execute_python accepts it optionally."""
         from fxhoudinimcp.server import mcp
 
         tools = {t.name: t for t in await mcp.list_tools()}
-        for tool_name in ("execute_python", "create_wrangle"):
-            schema = tool_input_schema(tools[tool_name])
-            assert "justification" in schema["required"], (
-                f"{tool_name} must require a justification"
-            )
+        wrangle_schema = tool_input_schema(tools["create_wrangle"])
+        assert "justification" in wrangle_schema["required"]
+        py_schema = tool_input_schema(tools["execute_python"])
+        assert "justification" in py_schema["properties"]
+        assert "code" in py_schema["required"]
 
 
 class TestWorkflowTools:

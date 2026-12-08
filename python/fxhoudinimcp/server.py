@@ -20,13 +20,26 @@ from contextlib import asynccontextmanager
 from fxhoudinimcp._loader import load_markdown
 
 # Third-party
-from fxhoudinimcp._sdk import Server, build_server, forbid_unknown_arguments, report_progress
+from fxhoudinimcp._sdk import (
+    Server,
+    build_server,
+    forbid_unknown_arguments,
+    make_tool_annotations,
+    report_progress,
+)
 from fxhoudinimcp._version import __version__
 
 # Internal
 from fxhoudinimcp.bridge import HoudiniBridge, find_servers
 from fxhoudinimcp.compat import compatibility_warning
 from fxhoudinimcp.node_versions import staleness_warning
+from fxhoudinimcp.toolsets import (
+    TOOL_ARG_ALIASES,
+    is_read_only_mode,
+    is_read_only_tool,
+    should_register_tool,
+    tool_annotation_kwargs,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +93,8 @@ class _ReportingBridge:
             return await run(command, params, timeout)
         finally:
             beat.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await beat
 
 
 def _get_bridge(ctx) -> HoudiniBridge:
@@ -132,7 +147,7 @@ async def _discover(bridge: HoudiniBridge, pinned: bool) -> None:
                 )
             elif port != bridge.port:
                 logger.info("Found Houdini on port %d", port)
-            if port != bridge.port:
+            if port != bridge.port and not getattr(bridge, "_has_executed", False):
                 await bridge.retarget(port)
 
     try:
@@ -195,6 +210,12 @@ async def lifespan(server: Server):
         yield {"bridge": bridge}
     finally:
         discovery.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await discovery
+        with contextlib.suppress(Exception):
+            from fxhoudinimcp.tools.session import cleanup_started_sessions
+
+            await cleanup_started_sessions()
         _bridge = None
         await bridge.close()
 
@@ -239,12 +260,37 @@ def _compact_tool(*args, **kwargs):
 
     The module-level function stays the original, returning its dict, so code
     and tests that call a tool directly see no difference.
+
+    Automatically attaches MCP ToolAnnotations (readOnlyHint, destructiveHint,
+    idempotentHint, openWorldHint), honours FXHOUDINIMCP_READ_ONLY and
+    FXHOUDINIMCP_DEV, and normalizes known high-friction argument aliases.
     """
-    register = _sdk_tool(*args, **kwargs)
 
     def decorator(function):
+        tool_name = kwargs.get("name") or function.__name__
+        if not should_register_tool(tool_name):
+            return function
+
+        reg_kwargs = dict(kwargs)
+        if "annotations" not in reg_kwargs:
+            hints = tool_annotation_kwargs(tool_name)
+            ann = make_tool_annotations(
+                read_only=hints["readOnlyHint"],
+                destructive=hints["destructiveHint"],
+                idempotent=hints["idempotentHint"],
+                open_world=hints["openWorldHint"],
+            )
+            if ann is not None:
+                reg_kwargs["annotations"] = ann
+
+        register = _sdk_tool(*args, **reg_kwargs)
+
         @functools.wraps(function)
         async def compact(*call_args, **call_kwargs):
+            if is_read_only_mode() and not is_read_only_tool(tool_name):
+                raise PermissionError(
+                    f"Tool '{tool_name}' is blocked because FXHOUDINIMCP_READ_ONLY is enabled."
+                )
             result = await function(*call_args, **call_kwargs)
             return compact_json(result) if isinstance(result, dict) else result
 
@@ -255,7 +301,7 @@ def _compact_tool(*args, **kwargs):
         with contextlib.suppress(Exception):
             compact.__signature__ = inspect.signature(function, eval_str=True)
         register(compact)
-        forbid_unknown_arguments(mcp, kwargs.get("name") or function.__name__)
+        forbid_unknown_arguments(mcp, tool_name, aliases=TOOL_ARG_ALIASES.get(tool_name))
         return function
 
     return decorator

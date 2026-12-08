@@ -186,3 +186,29 @@ async def playbar_control(
     if fps is not None:
         params["fps"] = fps
     return await bridge.execute("animation.playbar_control", params)
+
+
+@mcp.tool()
+async def sample_transforms(
+    ctx: Context,
+    node_paths: list[str],
+    frames: list[float] | None = None,
+    lop_node_path: str | None = None,
+) -> dict:
+    """Sample world transforms for OBJ nodes or Solaris USD prims across frames in one call.
+
+    Restores the original playbar frame afterwards. When *lop_node_path* is
+    supplied, *node_paths* are USD prim paths on that LOP's stage.
+
+    Args:
+        node_paths: List of OBJ node paths (or USD prim paths if lop_node_path is set).
+        frames: List of frames to sample (default: current frame only).
+        lop_node_path: Optional LOP node path to sample USD prim transforms on.
+    """
+    bridge = _get_bridge(ctx)
+    params: dict[str, Any] = {"node_paths": node_paths}
+    if frames is not None:
+        params["frames"] = frames
+    if lop_node_path is not None:
+        params["lop_node_path"] = lop_node_path
+    return await bridge.execute("animation.sample_transforms", params)

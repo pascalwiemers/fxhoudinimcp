@@ -9,16 +9,63 @@ from __future__ import annotations
 
 # Built-in
 import asyncio
+import base64
+import contextlib
 import os
 import tempfile
 import time
 from typing import Any
 
 # Third-party
-from fxhoudinimcp._sdk import Context
+from fxhoudinimcp._sdk import Context, make_image_content, make_text_content
 
 # Internal
-from fxhoudinimcp.server import _get_bridge, mcp
+from fxhoudinimcp.server import _get_bridge, compact_json, mcp
+
+_MAX_TEMP_CAPTURES = 100
+_MAX_TEMP_AGE_SECONDS = 24 * 3600
+
+
+def _prune_temp_captures(folder: str) -> None:
+    """Keep the temp capture directory bounded by age and file count."""
+    with contextlib.suppress(OSError):
+        now = time.time()
+        entries = []
+        for name in os.listdir(folder):
+            if not name.endswith((".png", ".jpg", ".jpeg")):
+                continue
+            full = os.path.join(folder, name)
+            try:
+                mtime = os.path.getmtime(full)
+            except OSError:
+                continue
+            if now - mtime > _MAX_TEMP_AGE_SECONDS:
+                with contextlib.suppress(OSError):
+                    os.remove(full)
+            else:
+                entries.append((mtime, full))
+        if len(entries) > _MAX_TEMP_CAPTURES:
+            entries.sort()
+            for _, full in entries[: len(entries) - _MAX_TEMP_CAPTURES]:
+                with contextlib.suppress(OSError):
+                    os.remove(full)
+
+
+def _with_optional_image(result: dict, return_image: bool):
+    """Attach an MCP ImageContent block when *return_image* is True and the file exists."""
+    if not return_image or not isinstance(result, dict):
+        return result
+    path = result.get("output_path")
+    if not path or not os.path.isfile(path):
+        return result
+    ext = os.path.splitext(path)[1].lower()
+    mime = "image/jpeg" if ext in (".jpg", ".jpeg") else "image/png"
+    try:
+        with open(path, "rb") as fh:
+            b64 = base64.b64encode(fh.read()).decode("ascii")
+    except OSError:
+        return result
+    return [make_text_content(compact_json(result)), make_image_content(data=b64, mime_type=mime)]
 
 
 def capture_path(output_path: str | None, prefix: str) -> str:
@@ -32,6 +79,7 @@ def capture_path(output_path: str | None, prefix: str) -> str:
         return output_path
     folder = os.path.join(tempfile.gettempdir(), "fxhoudinimcp")
     os.makedirs(folder, exist_ok=True)
+    _prune_temp_captures(folder)
     return os.path.join(folder, f"{prefix}_{time.time_ns() // 1_000_000}.png")
 
 
@@ -134,10 +182,9 @@ async def set_viewport_renderer(
     viewport instead of writing full renders to disk.
 
     Args:
-        renderer: Renderer name. The result reports the delegate that is
-            actually active afterwards, read back from Houdini rather than
-            inferred from a setter not raising.
-        renderer: Renderer name — "GL", "Storm", "Karma CPU", "Karma XPU", etc. Case-insensitive partial match.
+        renderer: Renderer name ("GL", "Storm", "Karma CPU", "Karma XPU", etc.;
+            case-insensitive partial match). The result reports the delegate
+            actually active afterwards, read back from Houdini.
         pane_name: Pane tab name.
     """
     bridge = _get_bridge(ctx)
@@ -232,12 +279,15 @@ async def capture_screenshot(
     output_path: str | None = None,
     pane_name: str | None = None,
     settle_seconds: float = 0,
-) -> dict:
+    return_image: bool = False,
+) -> dict | list:
     """Capture a screenshot of the viewport or a specific pane tab.
 
-    The image is written to disk only; open ``output_path`` with your file
-    reader to look at it. Prefer get_geometry_info, get_node_info or
-    get_scene_summary unless visual confirmation is genuinely needed.
+    Writes the image to disk (default: temp PNG); pass ``return_image=True`` to
+    also include the image inline as MCP ImageContent. Otherwise open
+    ``output_path`` with your file reader to look at it. Prefer
+    get_geometry_info, get_node_info or get_scene_summary unless visual
+    confirmation is genuinely needed.
     The frame is the viewport's own size and view. For a set size,
     render_viewport(resolution=...); to frame one object first,
     frame_all(node_paths=...), and for frames of one scale across a
@@ -257,6 +307,7 @@ async def capture_screenshot(
         settle_seconds: Wait this long before capturing, without blocking
             Houdini, so a Karma viewport can converge after a change. Use
             this instead of a shell sleep between calls. Capped at 120.
+        return_image: If True, also return the PNG inline as MCP ImageContent.
     """
     bridge = _get_bridge(ctx)
     if settle_seconds > 0:
@@ -264,7 +315,8 @@ async def capture_screenshot(
     params: dict[str, Any] = {"output_path": capture_path(output_path, "screenshot")}
     if pane_name is not None:
         params["pane_name"] = pane_name
-    return await bridge.execute("viewport.capture_screenshot", params)
+    result = await bridge.execute("viewport.capture_screenshot", params)
+    return _with_optional_image(result, return_image)
 
 
 @mcp.tool()
@@ -272,27 +324,31 @@ async def capture_network_editor(
     ctx: Context,
     output_path: str | None = None,
     node_path: str | None = None,
-) -> dict:
+    return_image: bool = False,
+) -> dict | list:
     """Capture a screenshot of the network editor.
 
     With node_path the view is put on that node at once (no animated flight),
     and the reply says what the frame shows: visible_bounds, node_bounds and
     node_in_view, all in network space.
 
-    The image is written to disk only; open ``output_path`` with your file
-    reader to look at it. Prefer get_node_info or list_children for inspecting
-    node connections unless visual confirmation of wiring is genuinely needed.
+    The image is written to disk (pass ``return_image=True`` to also include it
+    inline as MCP ImageContent); open ``output_path`` with your file reader to
+    look at it. Prefer get_node_info or list_children for inspecting node
+    connections unless visual confirmation of wiring is genuinely needed.
 
     Args:
         output_path: Image file path; variables ($JOB) are expanded. Default: a
             new PNG in the temp dir.
         node_path: Node path to frame before capture.
+        return_image: If True, also return the PNG inline as MCP ImageContent.
     """
     bridge = _get_bridge(ctx)
     params: dict[str, Any] = {"output_path": capture_path(output_path, "network")}
     if node_path is not None:
         params["node_path"] = node_path
-    return await bridge.execute("viewport.capture_network_editor", params)
+    result = await bridge.execute("viewport.capture_network_editor", params)
+    return _with_optional_image(result, return_image)
 
 
 @mcp.tool()

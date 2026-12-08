@@ -2446,10 +2446,11 @@ def find_expensive_nodes(
     finally:
         profile.stop()
 
-    out = os.path.join(tempfile.mkdtemp(), "profile.hperf")
-    profile.save(out)
-    with open(out, encoding="utf-8") as fh:
-        data = json.load(fh)
+    with tempfile.TemporaryDirectory(prefix="fxhoudinimcp_perf_") as tmpdir:
+        out = os.path.join(tmpdir, "profile.hperf")
+        profile.save(out)
+        with open(out, encoding="utf-8") as fh:
+            data = json.load(fh)
 
     rows: list[tuple[float, str]] = []
 
@@ -2806,3 +2807,173 @@ def get_cook_status(node_path: str = "/obj", **_: Any) -> dict:
 
 
 register_handler("graph.get_cook_status", get_cook_status)
+
+
+###### graph.cook_node
+
+
+def cook_node(
+    node_path: str,
+    frame: float | None = None,
+    force: bool = True,
+) -> dict[str, Any]:
+    """Force-cook a single node (SOP, LOP, COP, ROP, OBJ) even in Manual update mode.
+
+    Restores the original playbar frame when *frame* is provided and never
+    changes Houdini's global update mode.
+    """
+    node = hou.node(node_path)
+    if node is None:
+        raise hou.OperationFailed(f"Node not found: {node_path}")
+
+    original_frame = hou.frame()
+    if frame is not None:
+        hou.setFrame(float(frame))
+    try:
+        before_count = None
+        with contextlib.suppress(Exception):
+            before_count = node.cookCount()
+        node.cook(force=bool(force))
+        after_count = None
+        with contextlib.suppress(Exception):
+            after_count = node.cookCount()
+
+        result: dict[str, Any] = {
+            "success": True,
+            "node_path": node.path(),
+            "type": node.type().name(),
+            "category": node.type().category().name(),
+            "frame": hou.frame(),
+            "cook_count_before": before_count,
+            "cook_count_after": after_count,
+            "errors": [],
+            "warnings": [],
+        }
+        with contextlib.suppress(Exception):
+            result["errors"] = [e.splitlines()[0][:240] for e in node.errors()]
+            result["warnings"] = [w.splitlines()[0][:240] for w in node.warnings()]
+        if result["errors"]:
+            result["success"] = False
+
+        # Compact post-cook evidence depending on context
+        if hasattr(node, "geometry"):
+            with contextlib.suppress(Exception):
+                geo = node.geometry()
+                if geo is not None:
+                    result["points"] = len(geo.points())
+                    result["prims"] = len(geo.prims())
+        if hasattr(node, "stage"):
+            with contextlib.suppress(Exception):
+                stage = node.stage()
+                if stage is not None:
+                    result["has_stage"] = True
+        return result
+    finally:
+        if frame is not None:
+            hou.setFrame(original_frame)
+
+
+register_handler("graph.cook_node", cook_node)
+
+
+###### graph.get_network_snapshot
+
+
+def get_network_snapshot(
+    parent_path: str,
+    include_parms: bool = True,
+    max_nodes: int = 250,
+) -> dict[str, Any]:
+    """Atomic read-only snapshot of a network's topology, layout, flags, and parm hashes.
+
+    Designed for review/audit subagents and before/after diffing in one call.
+    """
+    import hashlib
+
+    parent = hou.node(parent_path)
+    if parent is None:
+        raise hou.OperationFailed(f"Network not found: {parent_path}")
+
+    children = list(parent.children())
+    truncated = len(children) > max_nodes
+    nodes_out: list[dict[str, Any]] = []
+
+    for child in children[:max_nodes]:
+        pos = None
+        with contextlib.suppress(Exception):
+            p = child.position()
+            pos = [round(float(p[0]), 3), round(float(p[1]), 3)]
+
+        flags: dict[str, bool] = {}
+        for fname, method in (
+            ("display", "isDisplayFlagSet"),
+            ("render", "isRenderFlagSet"),
+            ("bypass", "isBypassed"),
+            ("template", "isTemplateFlagSet"),
+        ):
+            with contextlib.suppress(Exception):
+                if hasattr(child, method) and getattr(child, method)():
+                    flags[fname] = True
+
+        inputs: list[dict[str, Any]] = []
+        with contextlib.suppress(Exception):
+            for conn in child.inputConnections():
+                src = conn.inputNode()
+                inputs.append(
+                    {
+                        "to_index": conn.inputIndex(),
+                        "from_node": src.name() if src is not None else None,
+                        "from_output": conn.outputIndex(),
+                    }
+                )
+
+        entry: dict[str, Any] = {
+            "name": child.name(),
+            "path": child.path(),
+            "type": child.type().name(),
+            "position": pos,
+            "flags": flags,
+            "inputs": inputs,
+        }
+
+        with contextlib.suppress(Exception):
+            comment = child.comment()
+            if comment:
+                entry["comment"] = comment
+        with contextlib.suppress(Exception):
+            errs = list(child.errors())
+            if errs:
+                entry["errors"] = [e.splitlines()[0][:200] for e in errs[:5]]
+
+        if include_parms:
+            non_default: dict[str, Any] = {}
+            spare_names: list[str] = []
+            with contextlib.suppress(Exception):
+                for parm in child.parms():
+                    with contextlib.suppress(Exception):
+                        if parm.isSpare():
+                            spare_names.append(parm.name())
+                    with contextlib.suppress(Exception):
+                        if not parm.isAtDefault():
+                            non_default[parm.name()] = parm.rawValue()
+            if spare_names:
+                entry["spare_parms"] = spare_names
+            if non_default:
+                digest = hashlib.sha1(
+                    json.dumps(non_default, sort_keys=True, default=str).encode("utf-8")
+                ).hexdigest()[:12]
+                entry["non_default_count"] = len(non_default)
+                entry["parm_hash"] = digest
+
+        nodes_out.append(entry)
+
+    return {
+        "parent_path": parent.path(),
+        "total_children": len(children),
+        "returned": len(nodes_out),
+        "truncated": truncated,
+        "nodes": nodes_out,
+    }
+
+
+register_handler("graph.get_network_snapshot", get_network_snapshot)

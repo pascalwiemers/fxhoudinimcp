@@ -274,3 +274,62 @@ async def redo(ctx: Context, steps: int = 1) -> dict:
     """
     bridge = _get_bridge(ctx)
     return await bridge.execute("scene.redo", {"steps": steps})
+
+
+@mcp.tool()
+async def save_backup_copy(ctx: Context, file_path: str) -> dict:
+    """Write a copy of the live session to ``file_path`` without renaming the open .hip.
+
+    Leaves the active scene path and unsaved-changes state untouched — ideal for
+    checkpoints or handing a snapshot to another fleet machine.
+
+    Args:
+        ctx: MCP context.
+        file_path: Destination .hip/.hiplc path ($HIP/$JOB expanded).
+    """
+    bridge = _get_bridge(ctx)
+    return await bridge.execute("scene.save_backup_copy", {"file_path": file_path})
+
+
+@mcp.tool()
+async def save_next_version(ctx: Context, suffix: str | None = None) -> dict:
+    """Save the open scene as the next free version (e.g. shot_v02.hiplc -> shot_v03.hiplc).
+
+    Preserves the extension (.hip/.hiplc/.hipnc) and skips any version numbers
+    that already exist on disk so nothing is ever overwritten.
+
+    Args:
+        ctx: MCP context.
+        suffix: Optional tag appended after the version number.
+    """
+    bridge = _get_bridge(ctx)
+    params: dict[str, Any] = {}
+    if suffix is not None:
+        params["suffix"] = suffix
+    return await bridge.execute("scene.save_next_version", params)
+
+
+@mcp.tool()
+async def collect_scene_assets(
+    ctx: Context,
+    dest_dir: str | None = None,
+    dry_run: bool = True,
+    copy_hip: bool = True,
+) -> dict:
+    """Audit (and optionally package) the open .hip and all referenced files/textures.
+
+    With ``dry_run=True`` (default), reports all existing and missing external
+    file references. With ``dry_run=False``, copies the live .hip (via
+    save_backup_copy) and every existing referenced file into ``dest_dir/assets``.
+
+    Args:
+        ctx: MCP context.
+        dest_dir: Target folder when dry_run=False ($HIP/$JOB expanded).
+        dry_run: Audit only when True (default); copy files when False.
+        copy_hip: Also write a backup copy of the open .hip into dest_dir.
+    """
+    bridge = _get_bridge(ctx)
+    params: dict[str, Any] = {"dry_run": dry_run, "copy_hip": copy_hip}
+    if dest_dir is not None:
+        params["dest_dir"] = dest_dir
+    return await bridge.execute("scene.collect_scene_assets", params)

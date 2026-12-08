@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import uuid
 from typing import Any
 
@@ -41,6 +42,14 @@ def _rpc_body(func_name: str, **kwargs: Any) -> dict[str, str]:
 PORT_SEARCH_RANGE = 16
 
 
+def _auth_headers(token: str | None = None) -> dict[str, str]:
+    """Optional Bearer auth header when FXHOUDINIMCP_TOKEN is configured."""
+    tok = os.environ.get("FXHOUDINIMCP_TOKEN", "").strip() if token is None else token.strip()
+    if tok:
+        return {"Authorization": f"Bearer {tok}"}
+    return {}
+
+
 async def find_servers(
     host: str,
     base: int,
@@ -58,16 +67,21 @@ async def find_servers(
     closed localhost port is not refused but times out, and one after another
     the 16 cost 15.8 s at every server start, against 1.1 s together.
     """
+    headers = _auth_headers()
 
     async def probe(client: httpx.AsyncClient, port: int) -> dict[str, Any] | None:
         try:
-            response = await client.post(f"http://{host}:{port}/api", data=_rpc_body("mcp.health"))
+            response = await client.post(
+                f"http://{host}:{port}/api",
+                data=_rpc_body("mcp.health"),
+                headers=headers or None,
+            )
             response.raise_for_status()
             payload = response.json()
         except Exception:
             return None  # nothing there, or not our endpoint
         if isinstance(payload, dict) and payload.get("status") == "ok":
-            return {**payload, "port": port}
+            return {**payload, "port": port, "host": host}
         return None
 
     async with httpx.AsyncClient(timeout=timeout) as client:
@@ -84,15 +98,25 @@ class HoudiniBridge:
     Calls are dispatched by function name inside the JSON-encoded body.
     """
 
-    def __init__(self, host: str = "localhost", port: int = 8100, timeout: float = 60.0):
+    def __init__(
+        self,
+        host: str = "localhost",
+        port: int = 8100,
+        timeout: float = 60.0,
+        token: str | None = None,
+    ):
         self.host = host
         self.port = port
         self.base_url = f"http://{host}:{port}"
         self.timeout = timeout
+        self.token = token
         self._client: httpx.AsyncClient | None = None
+        self._has_executed = False
 
-    async def retarget(self, port: int) -> None:
-        """Talk to the Houdini on ``port`` from now on (connect_houdini, start_houdini)."""
+    async def retarget(self, port: int, host: str | None = None) -> None:
+        """Talk to the Houdini on ``host:port`` from now on (connect_houdini, start_houdini)."""
+        if host is not None:
+            self.host = host
         self.port = port
         self.base_url = f"http://{self.host}:{port}"
         await self._reset_client()
@@ -103,14 +127,20 @@ class HoudiniBridge:
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
-            self._client = httpx.AsyncClient(timeout=self.timeout)
+            self._client = httpx.AsyncClient(
+                timeout=self.timeout,
+                headers=_auth_headers(self.token),
+            )
         return self._client
 
     async def _reset_client(self) -> httpx.AsyncClient:
         """Discard the connection pool and return a fresh client."""
         if self._client is not None and not self._client.is_closed:
             await self._client.aclose()
-        self._client = httpx.AsyncClient(timeout=self.timeout)
+        self._client = httpx.AsyncClient(
+            timeout=self.timeout,
+            headers=_auth_headers(self.token),
+        )
         return self._client
 
     async def _post(
@@ -162,8 +192,10 @@ class HoudiniBridge:
             HoudiniCommandError: Houdini returned an error
         """
         request_id = str(uuid.uuid4())
+        self._has_executed = True
         logger.info("→ Houdini: %s", command)
 
+        effective_timeout = self.timeout if timeout is None else timeout
         try:
             response = await self._post(
                 _rpc_body(
@@ -172,7 +204,7 @@ class HoudiniBridge:
                     params=params or {},
                     request_id=request_id,
                 ),
-                timeout=timeout or self.timeout,
+                timeout=effective_timeout,
             )
             response.raise_for_status()
         except (httpx.ConnectError, httpx.RemoteProtocolError) as e:

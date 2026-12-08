@@ -1789,13 +1789,26 @@ def _create_spare_parameters(
 
     node.setParmTemplateGroup(ptg)
 
-    return {
+    # Wrangle VEX compiles against the parm interface that existed at last
+    # compile: creating spare parms afterwards leaves chf()/chi()/chv() reading
+    # 0 until the snippet is touched to trigger a recompile.
+    wrangle_recompiled = False
+    with contextlib.suppress(Exception):
+        snippet = node.parm("snippet")
+        if snippet is not None and isinstance(snippet.rawValue(), str):
+            snippet.set(snippet.rawValue())
+            wrangle_recompiled = True
+
+    result = {
         "node_path": node_path,
         "created": created,
         "updated": updated,
         "count": len(created) + len(updated),
         "folder_name": folder_name,
     }
+    if wrangle_recompiled:
+        result["wrangle_recompiled"] = True
+    return result
 
 
 register_handler("parameters.create_spare_parameters", _create_spare_parameters)
@@ -1826,6 +1839,18 @@ def _parm_entry(parm: hou.Parm, include_defaults: bool) -> dict[str, Any]:
         # sweep that was 2398 -> 4429 characters for nothing new.
         if not at_default:
             entry.update(_default_of(parm))
+    # Surface DisableWhen / HideWhen conditionals when present so callers know
+    # why a control is greyed out or hidden (e.g. Karma XPU engine conditionals).
+    with contextlib.suppress(Exception):
+        conds = parm.parmTemplate().conditionals()
+        if isinstance(conds, dict) and conds:
+            formatted = {
+                (k.name() if hasattr(k, "name") else str(k)): str(v)
+                for k, v in conds.items()
+                if v
+            }
+            if formatted:
+                entry["conditionals"] = formatted
     return entry
 
 

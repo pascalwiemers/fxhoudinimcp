@@ -163,11 +163,14 @@ def _evaluate_expression(expression: str, language: str = "hscript", **_: Any) -
     Supports both HScript expressions (via `hou.hscriptExpression()`)
     and Python expressions (via `eval()`).
     """
-    if language.lower() == "python":
+    lang = as_text(language, "language").strip().lower()
+    if lang == "python":
         namespace: dict[str, Any] = {"hou": hou}
         result = eval(expression, namespace)  # noqa: S307
-    else:
+    elif lang == "hscript":
         result = hou.hscriptExpression(expression)
+    else:
+        raise ValueError(f"Unknown expression language '{language}'. Use 'hscript' or 'python'.")
 
     return {
         "expression": expression,

@@ -38,6 +38,15 @@ _COMMAND_TIMEOUT = 120  # seconds
 # Commands that must not run inside an undo group: they *are* the undo.
 _NO_UNDO_GROUP = frozenset({"scene.undo", "scene.redo"})
 
+# Commands that touch only disk/static files (no HOM) and can safely execute on
+# the hwebserver worker thread without stalling Houdini's main UI thread.
+_OFF_MAIN_THREAD_COMMANDS = frozenset({"help.search_help", "help.get_help_page"})
+
+# Commands blocked when FXHOUDINIMCP_DISABLE_CODE_EXEC is truthy.
+_CODE_EXEC_COMMANDS = frozenset({"code.execute_python", "code.execute_hscript"})
+
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+
 
 # Commands with no deadline. A cache write or a render takes as long as it
 # takes, shows Houdini's own progress dialog, and is cancelled from there;
@@ -234,27 +243,52 @@ def dispatch(command: str, params: dict[str, Any]) -> dict[str, Any]:
             },
         }
 
+    if (
+        command in _CODE_EXEC_COMMANDS
+        and os.environ.get("FXHOUDINIMCP_DISABLE_CODE_EXEC", "").strip().lower() in _TRUTHY
+    ):
+        return {
+            "status": "error",
+            "error": {
+                "code": "CODE_EXEC_DISABLED",
+                "message": (
+                    f"Command '{command}' is disabled by FXHOUDINIMCP_DISABLE_CODE_EXEC."
+                ),
+            },
+        }
+
     start_time = time.time()
 
-    def _execute():
+    def _execute(use_undo: bool = True):
         try:
-            with _undo_group(command):
+            if use_undo:
+                with _undo_group(command):
+                    result = handler(**params)
+            else:
                 result = handler(**params)
             return {"status": "success", "data": result}
         except TypeError as e:
             # A signature mismatch is Python talking about itself: "log_status()
             # missing 1 required positional argument: 'message'" names an internal
             # function, not the command, and does not say what the command accepts.
-            # The MCP tool schema catches this for compliant clients; anything
-            # reaching the HTTP bridge directly gets a usable answer instead.
+            # When the TypeError came from inside the handler (argument_error is
+            # None), report it as a normal TypeError instead of re-raising out of
+            # _execute (which misreported it as DISPATCH_ERROR).
             argument_error = _argument_error(command, handler, e)
-            if argument_error is None:
-                raise
+            if argument_error is not None:
+                return {
+                    "status": "error",
+                    "error": {
+                        "code": "BAD_ARGUMENTS",
+                        "message": argument_error,
+                        "traceback": traceback.format_exc(),
+                    },
+                }
             return {
                 "status": "error",
                 "error": {
-                    "code": "BAD_ARGUMENTS",
-                    "message": argument_error,
+                    "code": "TypeError",
+                    "message": readable_message(e),
                     "traceback": traceback.format_exc(),
                 },
             }
@@ -270,7 +304,11 @@ def dispatch(command: str, params: dict[str, Any]) -> dict[str, Any]:
 
     timeout = command_timeout(command)
     try:
-        if HAS_HDEFEREVAL and (seconds := dialogs.open_for()) is not None:
+        if command in _OFF_MAIN_THREAD_COMMANDS and os.environ.get("HFS"):
+            # Help search/read only accesses $HFS/houdini/help on disk; running
+            # on the worker thread keeps Houdini's UI responsive.
+            result = _execute(use_undo=False)
+        elif HAS_HDEFEREVAL and (seconds := dialogs.open_for()) is not None:
             # Queued behind the window it would run whenever someone closes
             # it, long after this reply.
             result = {
