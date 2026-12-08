@@ -60,6 +60,11 @@ OPT_DIR="$HOME/.local/opt/fxhoudinimcp"
 
 mkdir -p "$HOME/.local/opt" "$HOME/.local/bin"
 
+# Pick system CA bundle when git lacks a compiled-in default (e.g. homebrew/custom git on RHEL/Rocky)
+if [ -z "${{GIT_SSL_CAINFO:-}}" ] && [ -r /etc/pki/tls/certs/ca-bundle.crt ]; then
+    export GIT_SSL_CAINFO=/etc/pki/tls/certs/ca-bundle.crt
+fi
+
 # 1. Sync git checkout at ~/.local/opt/fxhoudinimcp (authoritative Houdini plugin source)
 if [ -d "$OPT_DIR/.git" ]; then
     git -C "$OPT_DIR" remote set-url origin "$REPO_URL"
